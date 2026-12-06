@@ -1,0 +1,17 @@
+services:
+  scheduler:
+    volumes:
+      - ./data:/usr/local/airflow/data
+      - ./artifacts:/usr/local/airflow/artifacts
+  api-server:
+    volumes:
+      - ./data:/usr/local/airflow/data
+      - ./artifacts:/usr/local/airflow/artifacts
+  dag-processor:
+    volumes:
+      - ./data:/usr/local/airflow/data
+      - ./artifacts:/usr/local/airflow/artifacts
+  triggerer:
+    volumes:
+      - ./data:/usr/local/airflow/data
+      - ./artifacts:/usr/local/airflow/artifacts
