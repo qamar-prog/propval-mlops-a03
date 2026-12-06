@@ -1,0 +1,20 @@
+{
+  "model_version": "1.0.0",
+  "model_family": "Ridge",
+  "feature_names": [
+    "MedInc",
+    "HouseAge",
+    "AveRooms",
+    "AveBedrms",
+    "Population",
+    "AveOccup",
+    "Latitude",
+    "Longitude"
+  ],
+  "eval_rows": 2064,
+  "rmse": 0.7222,
+  "mae": 0.5281,
+  "r2": 0.6165,
+  "random_state": 42,
+  "trained_at": "2026-12-06T22:29:29.383796+00:00"
+}
