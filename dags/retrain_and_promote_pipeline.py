@@ -1,22 +1,30 @@
-"""DAG 1: daily retrain, evaluate, and champion-challenger promotion."""
+from datetime import datetime, timedelta
 
-from __future__ import annotations
-
-from datetime import datetime
-
-from airflow.sdk import dag
+from airflow.sdk import dag, task, TriggerRule  # TriggerRule is used in the join task later
 
 
 @dag(
     dag_id="retrain_and_promote_pipeline",
-    schedule="@daily",
-    start_date=datetime(2026, 1, 1),
-    catchup=False,
-    default_args={"retries": 2},
-    tags=["propval", "training"],
+    description="Daily retraining with champion-challenger promotion for PropVal.",
+    schedule="@daily",                 # runs once per day
+    start_date=datetime(2026, 1, 1),   # fixed start_date (no datetime.now())
+    catchup=False,                     # don't backfill missed intervals
+    default_args={
+        "owner": "qamar",
+        "retries": 2,                  # each task retries twice on failure
+        "retry_delay": timedelta(seconds=30),
+    },
+    tags=["propval", "retraining"],
 )
 def retrain_and_promote_pipeline():
-    """Merge data, train candidates, and promote only when the gate passes."""
+
+    @task
+    def placeholder():
+        # Temporary task so the DAG imports cleanly.
+        # We replace it with the real tasks heading by heading.
+        print("DAG 1 skeleton loaded.")
+
+    placeholder()
 
 
 retrain_and_promote_pipeline()
