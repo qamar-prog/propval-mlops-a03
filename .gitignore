@@ -1,0 +1,16 @@
+.env
+*.pem
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.astro/
+
+# Generated datasets and model binaries stay local.
+data/*.csv
+artifacts/**/*.joblib
+artifacts/**/*.csv
+artifacts/**/*.json
+artifacts/**/*.jsonl
+!artifacts/.gitkeep
+!data/.gitkeep
