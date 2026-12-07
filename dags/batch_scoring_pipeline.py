@@ -1,20 +1,27 @@
 import json
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from airflow.sdk import dag, task
+from airflow.sdk import dag, task, get_current_context
 
 # Inside the Astro container the project root is /usr/local/airflow
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = PROJECT_ROOT / "data"
 ARTIFACTS_DIR = PROJECT_ROOT / "artifacts"
 CHAMPION_DIR = ARTIFACTS_DIR / "champion"
+TMP_DIR = ARTIFACTS_DIR / "tmp"
 
 MODEL_PATH = CHAMPION_DIR / "model.joblib"
 METADATA_PATH = CHAMPION_DIR / "metrics.json"
 INCOMING_PATH = DATA_DIR / "incoming_scoring.csv"
 
 REQUIRED_METADATA_KEYS = ["model_version", "model_family", "feature_names", "rmse", "mae", "r2"]
+
+
+def _safe_run_id(run_id: str) -> str:
+    """Make an Airflow run_id safe for filenames (':' and '+' are invalid on Windows)."""
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", run_id)
 
 
 @dag(
@@ -78,9 +85,59 @@ def batch_scoring_pipeline():
         return summary  # lightweight XCom: paths, version and row count only
 
     # ---------------------------------------------------------------
+    # Batch Inference
+    # ---------------------------------------------------------------
+    @task
+    def run_batch_inference(preflight: dict) -> dict:
+        """Load the active champion and predict every row in incoming_scoring.csv."""
+        import time
+
+        import joblib
+        import numpy as np
+        import pandas as pd
+        from include.ml.preprocess import FEATURE_COLUMNS
+
+        run_id = _safe_run_id(get_current_context()["run_id"])
+
+        model = joblib.load(preflight["model_path"])
+        incoming = pd.read_csv(preflight["incoming_path"])
+        X = incoming[FEATURE_COLUMNS]
+
+        start = time.perf_counter()
+        predictions = model.predict(X)
+        inference_seconds = round(time.perf_counter() - start, 4)
+
+        # Sanity checks on the output
+        if len(predictions) != len(incoming):
+            raise ValueError(
+                f"Prediction count {len(predictions)} does not match input rows {len(incoming)}"
+            )
+        if not np.isfinite(predictions).all():
+            raise ValueError("Batch inference produced NaN or infinite predictions")
+
+        # Persist predictions to a temporary file; only the path goes through XCom
+        TMP_DIR.mkdir(parents=True, exist_ok=True)
+        raw_path = TMP_DIR / f"batch_predictions_raw_{run_id}.csv"
+        pd.DataFrame(
+            {"row_id": np.arange(len(predictions)), "predicted_median_value": predictions}
+        ).to_csv(raw_path, index=False)
+
+        summary = {
+            "predictions_path": str(raw_path),
+            "run_id": run_id,
+            "model_version": preflight["model_version"],
+            "model_family": preflight["model_family"],
+            "record_count": int(len(predictions)),
+            "inference_seconds": inference_seconds,
+        }
+        print(f"Batch inference complete: {summary}")
+        return summary  # lightweight XCom: path and counts, never the predictions themselves
+
+    # ---------------------------------------------------------------
     # Task wiring
     # ---------------------------------------------------------------
     preflight = check_inputs_and_model()
+    inference = run_batch_inference(preflight)
 
 
 batch_scoring_pipeline()
