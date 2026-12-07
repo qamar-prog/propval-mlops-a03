@@ -1,13 +1,22 @@
-from datetime import datetime, timedelta
+import json
+import os
+import shutil
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from airflow.sdk import dag, task, TriggerRule  # TriggerRule is used later in the join task
+from airflow.sdk import dag, task, TriggerRule  # TriggerRule is used in the join task (next heading)
 
 # Inside the Astro container the project root is /usr/local/airflow
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = PROJECT_ROOT / "data"
 ARTIFACTS_DIR = PROJECT_ROOT / "artifacts"
 TMP_DIR = ARTIFACTS_DIR / "tmp"
+CHAMPION_DIR = ARTIFACTS_DIR / "champion"
+ARCHIVE_DIR = ARTIFACTS_DIR / "archive"
+
+# Promotion gate (from the assignment)
+MIN_R2 = 0.78
+MIN_DELTA_R2 = 0.005
 
 
 def _train_candidate(model_name: str, model_family: str, validated: dict, out_file: str) -> dict:
@@ -41,6 +50,62 @@ def _train_candidate(model_name: str, model_family: str, validated: dict, out_fi
     }
     print(f"Trained candidate: {summary}")
     return summary  # lightweight XCom: path and metadata only, never the model object
+
+
+def _evaluate_candidate(train_summary: dict) -> dict:
+    """Score a trained candidate on eval_holdout.csv and return a lightweight summary."""
+    from include.ml.evaluate import evaluate_model
+
+    metadata = evaluate_model(
+        model_path=train_summary["model_path"],
+        eval_path=DATA_DIR / "eval_holdout.csv",
+        metrics_path=None,                      # temporary candidate: don't write metrics.json
+        model_version="candidate",
+        model_family=train_summary["model_family"],
+        random_state=42,
+    )
+
+    summary = {
+        "model_name": train_summary["model_name"],
+        "model_family": train_summary["model_family"],
+        "model_path": train_summary["model_path"],   # temporary artifact path, not the model
+        "eval_rows": metadata["eval_rows"],
+        "rmse": metadata["rmse"],
+        "mae": metadata["mae"],
+        "r2": metadata["r2"],
+    }
+    print(f"Evaluation summary: {summary}")
+    return summary  # lightweight XCom: three metrics plus a path
+
+
+def _load_champion_metadata() -> dict:
+    return json.loads((CHAMPION_DIR / "metrics.json").read_text(encoding="utf-8"))
+
+
+def _promotion_decision(best: dict, champion: dict) -> tuple[bool, float, str]:
+    """Apply the promotion gate. Returns (promote, delta_r2, human-readable reason)."""
+    best_r2 = float(best["r2"])
+    champion_r2 = float(champion["r2"])
+    delta = round(best_r2 - champion_r2, 6)
+
+    if best_r2 < MIN_R2:
+        return False, delta, (
+            f"best challenger R2 {best_r2:.4f} is below the absolute threshold {MIN_R2}"
+        )
+    if delta < MIN_DELTA_R2:
+        return False, delta, (
+            f"improvement over champion is {delta:.4f}, below the required delta R2 {MIN_DELTA_R2}"
+        )
+    return True, delta, (
+        f"best challenger R2 {best_r2:.4f} >= {MIN_R2} and improves on champion by {delta:.4f} "
+        f"(>= {MIN_DELTA_R2})"
+    )
+
+
+def _bump_major(version: str) -> str:
+    """1.0.0 -> 2.0.0"""
+    major = int(version.split(".")[0])
+    return f"{major + 1}.0.0"
 
 
 @dag(
@@ -132,6 +197,115 @@ def retrain_and_promote_pipeline():
         )
 
     # ---------------------------------------------------------------
+    # Evaluation and XCom Metadata Passing
+    # ---------------------------------------------------------------
+    @task
+    def evaluate_model_a(train_summary: dict) -> dict:
+        """Evaluate Model A on eval_holdout.csv."""
+        return _evaluate_candidate(train_summary)
+
+    @task
+    def evaluate_model_b(train_summary: dict) -> dict:
+        """Evaluate Model B on eval_holdout.csv."""
+        return _evaluate_candidate(train_summary)
+
+    # ---------------------------------------------------------------
+    # Champion-vs-Challenger Branching
+    # ---------------------------------------------------------------
+    @task
+    def select_best_challenger(eval_a: dict, eval_b: dict) -> dict:
+        """Pick the candidate with the higher held-out R2."""
+        best = eval_a if eval_a["r2"] >= eval_b["r2"] else eval_b
+        print(
+            f"Model A R2={eval_a['r2']:.4f} | Model B R2={eval_b['r2']:.4f} "
+            f"-> best challenger: {best['model_family']}"
+        )
+        return best
+
+    @task.branch
+    def decide_promotion(best: dict) -> str:
+        """Return the task_id of the branch to follow."""
+        champion = _load_champion_metadata()
+        promote, delta, reason = _promotion_decision(best, champion)
+        print(
+            f"Champion v{champion['model_version']} R2={champion['r2']:.4f} | "
+            f"best challenger {best['model_family']} R2={best['r2']:.4f} | "
+            f"delta R2={delta:.4f}"
+        )
+        print(f"Decision: {'promote_challenger' if promote else 'keep_current_champion'} ({reason})")
+        return "promote_challenger" if promote else "keep_current_champion"
+
+    @task
+    def promote_challenger(best: dict) -> dict:
+        """Archive the current champion, then install the winner as the new champion."""
+        old_meta = _load_champion_metadata()
+        old_version = old_meta["model_version"]
+        new_version = _bump_major(old_version)
+
+        # 1. Archive the existing champion
+        archive_dir = ARCHIVE_DIR / f"v{old_version}"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(CHAMPION_DIR / "model.joblib", archive_dir / "model.joblib")
+        shutil.copy2(CHAMPION_DIR / "metrics.json", archive_dir / "metrics.json")
+
+        # 2. Copy the winning model into place (copy to a temp name, then atomic replace,
+        #    so the FastAPI reload never sees a half-written file)
+        tmp_model = CHAMPION_DIR / "model.joblib.tmp"
+        shutil.copy2(best["model_path"], tmp_model)
+        os.replace(tmp_model, CHAMPION_DIR / "model.joblib")
+
+        # 3. Write updated metadata with the incremented version
+        from include.ml.preprocess import FEATURE_COLUMNS
+
+        now = datetime.now(timezone.utc).isoformat()
+        new_meta = {
+            "model_version": new_version,
+            "model_family": best["model_family"],
+            "feature_names": FEATURE_COLUMNS,
+            "eval_rows": best["eval_rows"],
+            "rmse": best["rmse"],
+            "mae": best["mae"],
+            "r2": best["r2"],
+            "random_state": 42,
+            "trained_at": now,
+            "promoted_at": now,
+            "previous_version": old_version,
+        }
+        tmp_meta = CHAMPION_DIR / "metrics.json.tmp"
+        tmp_meta.write_text(json.dumps(new_meta, indent=2), encoding="utf-8")
+        os.replace(tmp_meta, CHAMPION_DIR / "metrics.json")
+
+        summary = {
+            "decision": "promoted",
+            "old_version": old_version,
+            "new_version": new_version,
+            "model_family": best["model_family"],
+            "r2": best["r2"],
+            "archive_path": str(archive_dir),
+        }
+        print(f"Promotion complete: {summary}")
+        return summary
+
+    @task
+    def keep_current_champion(best: dict) -> dict:
+        """Log why the champion stays. artifacts/champion/ is not modified."""
+        champion = _load_champion_metadata()
+        _, delta, reason = _promotion_decision(best, champion)
+
+        summary = {
+            "decision": "kept",
+            "champion_version": champion["model_version"],
+            "champion_r2": champion["r2"],
+            "best_challenger": best["model_family"],
+            "best_challenger_r2": best["r2"],
+            "delta_r2": delta,
+            "reason": reason,
+        }
+        print(f"Keeping champion v{champion['model_version']}: {reason}")
+        print(f"Comparison: {summary}")
+        return summary
+
+    # ---------------------------------------------------------------
     # Task wiring
     # ---------------------------------------------------------------
     ingested = ingest_and_merge()
@@ -140,6 +314,19 @@ def retrain_and_promote_pipeline():
     # Both candidates depend only on `validated`, so Airflow runs them in parallel
     model_a = train_model_a(validated)
     model_b = train_model_b(validated)
+
+    # Each evaluation consumes its trainer's XCom (path and metadata only)
+    eval_a = evaluate_model_a(model_a)
+    eval_b = evaluate_model_b(model_b)
+
+    best = select_best_challenger(eval_a, eval_b)
+    decision = decide_promotion(best)
+
+    promote = promote_challenger(best)
+    keep = keep_current_champion(best)
+
+    # The branch task decides which of these two runs; the other is skipped
+    decision >> [promote, keep]
 
 
 retrain_and_promote_pipeline()
