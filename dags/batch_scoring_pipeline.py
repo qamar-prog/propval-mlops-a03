@@ -1,6 +1,7 @@
 import json
+import os
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from airflow.sdk import dag, task, get_current_context
@@ -11,12 +12,18 @@ DATA_DIR = PROJECT_ROOT / "data"
 ARTIFACTS_DIR = PROJECT_ROOT / "artifacts"
 CHAMPION_DIR = ARTIFACTS_DIR / "champion"
 TMP_DIR = ARTIFACTS_DIR / "tmp"
+PREDICTIONS_DIR = ARTIFACTS_DIR / "predictions"
 
 MODEL_PATH = CHAMPION_DIR / "model.joblib"
 METADATA_PATH = CHAMPION_DIR / "metrics.json"
 INCOMING_PATH = DATA_DIR / "incoming_scoring.csv"
+BATCH_STATS_PATH = ARTIFACTS_DIR / "batch_stats.json"
 
 REQUIRED_METADATA_KEYS = ["model_version", "model_family", "feature_names", "rmse", "mae", "r2"]
+
+# Extreme-prediction thresholds (from the assignment)
+EXTREME_LOW = 0.5
+EXTREME_HIGH = 5.0
 
 
 def _safe_run_id(run_id: str) -> str:
@@ -134,10 +141,68 @@ def batch_scoring_pipeline():
         return summary  # lightweight XCom: path and counts, never the predictions themselves
 
     # ---------------------------------------------------------------
+    # Parallel Post-Processing (fan-out)
+    # ---------------------------------------------------------------
+    @task
+    def save_batch_predictions(inference: dict) -> dict:
+        """Write timestamped predictions to artifacts/predictions/batch_<run_id>.csv."""
+        import pandas as pd
+
+        raw = pd.read_csv(inference["predictions_path"])
+        features = pd.read_csv(INCOMING_PATH)
+
+        if len(raw) != len(features):
+            raise ValueError(
+                f"Row mismatch: {len(raw)} predictions vs {len(features)} incoming rows"
+            )
+
+        out = pd.concat([features.reset_index(drop=True), raw["predicted_median_value"]], axis=1)
+        out["model_version"] = inference["model_version"]
+        out["predicted_at"] = datetime.now(timezone.utc).isoformat()
+
+        PREDICTIONS_DIR.mkdir(parents=True, exist_ok=True)
+        out_path = PREDICTIONS_DIR / f"batch_{inference['run_id']}.csv"
+        out.to_csv(out_path, index=False)
+
+        summary = {"predictions_file": str(out_path), "rows": int(len(out))}
+        print(f"Saved batch predictions: {summary}")
+        return summary
+
+    @task
+    def compute_monitoring_stats(inference: dict) -> dict:
+        """Compute monitoring statistics and write artifacts/batch_stats.json."""
+        import pandas as pd
+
+        preds = pd.read_csv(inference["predictions_path"])["predicted_median_value"]
+
+        stats = {
+            "record_count": int(len(preds)),
+            "mean_prediction": round(float(preds.mean()), 4),
+            "min_prediction": round(float(preds.min()), 4),
+            "max_prediction": round(float(preds.max()), 4),
+            "extreme_prediction_count": int(((preds < EXTREME_LOW) | (preds > EXTREME_HIGH)).sum()),
+            "model_version": inference["model_version"],
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+        # Write through a temp file, then replace, so the API never reads a partial file
+        ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+        tmp_path = BATCH_STATS_PATH.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(stats, indent=2), encoding="utf-8")
+        os.replace(tmp_path, BATCH_STATS_PATH)
+
+        print(f"Monitoring stats written to {BATCH_STATS_PATH}: {stats}")
+        return stats
+
+    # ---------------------------------------------------------------
     # Task wiring
     # ---------------------------------------------------------------
     preflight = check_inputs_and_model()
     inference = run_batch_inference(preflight)
+
+    # Both tasks depend only on `inference`, so Airflow runs them in parallel
+    save_batch_predictions(inference)
+    compute_monitoring_stats(inference)
 
 
 batch_scoring_pipeline()
