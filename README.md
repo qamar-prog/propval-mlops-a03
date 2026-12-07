@@ -154,7 +154,34 @@ To repeat the promotion from a clean state, delete `artifacts/champion/` and `ar
 
 ### DAG 2: `batch_scoring_pipeline` (schedule `0 */6 * * *`)
 
-**TODO**: tasks, commands and the failure/retry demonstration are added in the next section.
+```bash
+astro dev run dags unpause batch_scoring_pipeline
+astro dev run dags trigger batch_scoring_pipeline
+```
+
+Task flow:
+
+```
+check_inputs_and_model -> run_batch_inference
+  -> save_batch_predictions   (artifacts/predictions/batch_<run_id>.csv)
+  -> compute_monitoring_stats (artifacts/batch_stats.json)
+```
+
+- `check_inputs_and_model` is a pre-flight guard. It fails the run if `artifacts/champion/model.joblib`, `artifacts/champion/metrics.json` or `data/incoming_scoring.csv` is missing, empty or fails schema checks.
+- `run_batch_inference` scores every row of `data/incoming_scoring.csv` with the active champion.
+- The two post-processing tasks run in parallel. `batch_stats.json` holds `record_count`, `mean_prediction`, `min_prediction`, `max_prediction`, `extreme_prediction_count` (predictions below 0.5 or above 5.0), `model_version` and `generated_at`.
+
+Failure and retry demonstration:
+
+```bash
+# 1. Break the input
+mv data/incoming_scoring.csv data/incoming_scoring.csv.bak     # PowerShell: Rename-Item
+# 2. Trigger the DAG: check_inputs_and_model fails after 2 retries, downstream tasks are upstream_failed
+astro dev run dags trigger batch_scoring_pipeline
+# 3. Restore the input and trigger a clean recovery run
+mv data/incoming_scoring.csv.bak data/incoming_scoring.csv
+astro dev run dags trigger batch_scoring_pipeline
+```
 
 ## Step 3: FastAPI service and frontend (Milestone 2)
 
