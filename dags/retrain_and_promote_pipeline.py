@@ -4,7 +4,7 @@ import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from airflow.sdk import dag, task, TriggerRule  # TriggerRule is used in the join task (next heading)
+from airflow.sdk import dag, task, TriggerRule, get_current_context
 
 # Inside the Astro container the project root is /usr/local/airflow
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -306,6 +306,42 @@ def retrain_and_promote_pipeline():
         return summary
 
     # ---------------------------------------------------------------
+    # Join Task
+    # ---------------------------------------------------------------
+    @task(trigger_rule=TriggerRule.NONE_FAILED_MIN_ONE_SUCCESS)
+    def log_pipeline_summary(best: dict) -> dict:
+        """Runs after whichever branch executed; the other branch is skipped, not failed."""
+        ti = get_current_context()["ti"]
+        # The branch that was skipped has no XCom, so xcom_pull returns None for it
+        promoted = ti.xcom_pull(task_ids="promote_challenger")
+        kept = ti.xcom_pull(task_ids="keep_current_champion")
+
+        branch_taken = "promote_challenger" if promoted else "keep_current_champion"
+        outcome = promoted or kept or {}
+
+        champion = _load_champion_metadata()
+        summary = {
+            "branch_taken": branch_taken,
+            "best_challenger": best["model_family"],
+            "best_challenger_r2": best["r2"],
+            "active_champion_version": champion["model_version"],
+            "active_champion_family": champion["model_family"],
+            "active_champion_r2": champion["r2"],
+            "outcome": outcome,
+        }
+        print("=" * 60)
+        print("PIPELINE SUMMARY")
+        print(f"  Branch taken        : {branch_taken}")
+        print(f"  Best challenger     : {best['model_family']} (R2={best['r2']:.4f})")
+        print(
+            f"  Active champion     : v{champion['model_version']} "
+            f"{champion['model_family']} (R2={champion['r2']:.4f})"
+        )
+        print(f"  Outcome             : {outcome}")
+        print("=" * 60)
+        return summary
+
+    # ---------------------------------------------------------------
     # Task wiring
     # ---------------------------------------------------------------
     ingested = ingest_and_merge()
@@ -327,6 +363,10 @@ def retrain_and_promote_pipeline():
 
     # The branch task decides which of these two runs; the other is skipped
     decision >> [promote, keep]
+
+    # Join: runs whichever branch was taken
+    summary = log_pipeline_summary(best)
+    [promote, keep] >> summary
 
 
 retrain_and_promote_pipeline()
