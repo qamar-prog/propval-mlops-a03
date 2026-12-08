@@ -189,7 +189,123 @@ astro dev run dags trigger batch_scoring_pipeline
 
 ## Step 4: Docker image (Milestone 2)
 
-**TODO**: build and run commands for the FastAPI backend container.
+## Step 3: FastAPI service and Streamlit frontend (Milestone 2)
+
+Install the local dependencies (`requirements-api.txt` includes `requirements.txt`):
+
+```bash
+python -m pip install -r requirements-api.txt -r requirements-frontend.txt
+cp .env.example .env          # PowerShell: Copy-Item .env.example .env
+```
+
+The champion artifacts in `artifacts/champion/` must exist before the API starts (from Step 1 or an Airflow promotion). If they are missing, the API logs a clear error and exits.
+
+### Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `MODEL_PATH` | `artifacts/champion/model.joblib` | Champion model artifact |
+| `METADATA_PATH` | `artifacts/champion/metrics.json` | Champion metadata |
+| `BATCH_STATS_PATH` | `artifacts/batch_stats.json` | Airflow batch summary |
+| `PREDICTION_LOG_PATH` | `artifacts/prediction_log.jsonl` | JSONL audit log |
+| `API_HOST`, `API_PORT` | `0.0.0.0`, `8000` | Server bind address |
+| `INFERENCE_MODE` | `local` | `local` or `sagemaker` (Milestone 3) |
+| `SAGEMAKER_ENDPOINT_NAME`, `AWS_REGION` | empty | Only needed when `INFERENCE_MODE=sagemaker` |
+| `API_BASE_URL` | `http://127.0.0.1:8000` | Used by the frontend to reach FastAPI |
+
+### Run the API, frontend and test client
+
+Terminal 1 (FastAPI, from the repository root):
+
+```bash
+uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+
+Terminal 2 (frontend):
+
+```bash
+streamlit run frontend/app.py --server.port 8501
+```
+
+Terminal 3 (automated checks):
+
+```bash
+python client/test_client.py
+python client/test_client.py --base-url http://127.0.0.1:8000
+```
+
+- Swagger UI: http://127.0.0.1:8000/docs (open `127.0.0.1`, not `0.0.0.0`, in the browser)
+- Frontend: http://localhost:8501
+
+### Endpoints
+
+| Endpoint | Method | Description |
+|---|---|---|
+| `/health` | GET | Status, `model_loaded`, active `model_version` |
+| `/predict` | POST | One record with all 8 features, returns the valuation |
+| `/predict/batch` | POST | `{"records": [...]}` with 1 to 50 records, returns predictions and summary statistics |
+| `/model/info` | GET | Version, family, feature names, rmse/mae/r2, promotion timestamp |
+| `/stats` | GET | Live serving metrics plus the latest Airflow batch summary |
+| `/model/reload` | POST | Reloads the champion from disk without restarting the server |
+
+Inputs are validated with Pydantic v2. Missing fields or out-of-range values return HTTP 422.
+
+Sample payload generator:
+
+```bash
+python -c "from sklearn.datasets import fetch_california_housing; import json; d=fetch_california_housing(); print(json.dumps(dict(zip(d.feature_names, map(float, d.data[0])))))"
+```
+
+On Windows PowerShell, use `curl.exe` (not `curl`) and send JSON from a file:
+
+```powershell
+curl.exe -s -X POST http://127.0.0.1:8000/predict -H "Content-Type: application/json" --data-binary "@payload.json"
+```
+
+### Audit logging
+
+Every `/predict` and `/predict/batch` call appends a JSON line to `artifacts/prediction_log.jsonl` through a FastAPI background task, after the response is sent. `/stats` derives the request counter and mean latency from this log.
+
+### Live model reload
+
+After Airflow promotes a new champion (or you replace the files in `artifacts/champion/`):
+
+```bash
+curl -X POST http://127.0.0.1:8000/model/reload
+curl http://127.0.0.1:8000/model/info
+```
+
+The response shows the previous and new version, and the Uvicorn process is not restarted. If the new artifacts cannot be read, the server keeps serving the old model.
+
+## Step 4: Docker image (Milestone 2)
+
+The root `Dockerfile` has two stages. The `api` stage is the lean, non-root FastAPI image (`python:3.11-slim`, user `appuser`, champion artifacts baked in). The last stage is the Astro Runtime image, so `astro dev start` still builds Airflow. Always build the API with `--target api`.
+
+The image copies `artifacts/champion/`, so run Step 1 or an Airflow promotion first. Stop any local Uvicorn first, because the container uses port 8000.
+
+```bash
+docker build --target api -t propval-api:1.0.0 .
+docker run -d --name propval-api -p 8000:8000 propval-api:1.0.0
+docker logs propval-api
+```
+
+Verify:
+
+```bash
+curl http://127.0.0.1:8000/health
+python client/test_client.py --base-url http://127.0.0.1:8000
+docker exec propval-api whoami        # appuser
+```
+
+Stop and remove the container when done:
+
+```bash
+docker stop propval-api && docker rm propval-api
+```
+
+Notes:
+- `/stats` shows `batch_summary: null` inside the container, because `artifacts/batch_stats.json` is not part of the image. Mount it with `-v` if you want it.
+- The image contains only `app/`, `requirements*.txt` and `artifacts/champion/`.
 
 ## Step 5: AWS deployment (Milestone 3)
 
