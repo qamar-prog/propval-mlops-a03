@@ -1,5 +1,6 @@
 import json
 import logging
+import threading
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -8,7 +9,7 @@ from typing import Optional
 
 import joblib
 import pandas as pd
-from fastapi import FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException
 
 from app import config
 from app.schemas import (
@@ -26,6 +27,9 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 logger = logging.getLogger("propval.api")
 
 REQUIRED_METADATA_KEYS = ("model_version", "model_family", "feature_names")
+
+# Serializes appends so concurrent requests cannot interleave partial lines
+_audit_lock = threading.Lock()
 
 
 def load_champion() -> dict:
@@ -92,6 +96,19 @@ def _predict(champion: dict, records: list[HousingFeatures]) -> list[float]:
     return [float(v) for v in champion["model"].predict(frame)]
 
 
+def append_audit_log(entry: dict) -> None:
+    """Append one JSON line to the audit log. Runs as a background task, after the response."""
+    try:
+        path = Path(config.PREDICTION_LOG_PATH)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(entry)
+        with _audit_lock:
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+    except Exception as exc:  # a logging failure must never break serving
+        logger.error("Could not write audit log entry: %s", exc)
+
+
 def _read_serving_stats() -> tuple[int, float]:
     """Total predictions served since startup and mean request latency, from the audit log."""
     path = Path(config.PREDICTION_LOG_PATH)
@@ -147,30 +164,56 @@ def health() -> dict:
 
 
 @app.post("/predict", response_model=PredictionResponse)
-def predict(features: HousingFeatures) -> PredictionResponse:
+def predict(features: HousingFeatures, background_tasks: BackgroundTasks) -> PredictionResponse:
     champion = app.state.champion  # read once so a reload mid-request cannot mix versions
 
     start = time.perf_counter()
-    value = _predict(champion, [features])[0]
+    value = round(_predict(champion, [features])[0], 4)
     latency_ms = round((time.perf_counter() - start) * 1000, 2)
+    version = champion["metadata"]["model_version"]
+
+    # Runs after the response is sent, so it adds no latency for the client
+    background_tasks.add_task(
+        append_audit_log,
+        {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "endpoint": "/predict",
+            "model_version": version,
+            "latency_ms": latency_ms,
+            "predicted_value": value,
+        },
+    )
 
     return PredictionResponse(
-        predicted_median_value=round(value, 4),
-        model_version=champion["metadata"]["model_version"],
+        predicted_median_value=value,
+        model_version=version,
         latency_ms=latency_ms,
         inference_source="local",
     )
 
 
 @app.post("/predict/batch", response_model=BatchPredictionResponse)
-def predict_batch(payload: BatchRequest) -> BatchPredictionResponse:
+def predict_batch(payload: BatchRequest, background_tasks: BackgroundTasks) -> BatchPredictionResponse:
     champion = app.state.champion
 
     start = time.perf_counter()
     values = _predict(champion, payload.records)
     latency_ms = round((time.perf_counter() - start) * 1000, 2)
+    version = champion["metadata"]["model_version"]
 
     predictions = [round(v, 4) for v in values]
+
+    background_tasks.add_task(
+        append_audit_log,
+        {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "endpoint": "/predict/batch",
+            "model_version": version,
+            "latency_ms": latency_ms,
+            "batch_size": len(predictions),
+        },
+    )
+
     return BatchPredictionResponse(
         predictions=predictions,
         summary=BatchSummary(
@@ -179,7 +222,7 @@ def predict_batch(payload: BatchRequest) -> BatchPredictionResponse:
             min=min(predictions),
             max=max(predictions),
         ),
-        model_version=champion["metadata"]["model_version"],
+        model_version=version,
         latency_ms=latency_ms,
         inference_source="local",
     )
