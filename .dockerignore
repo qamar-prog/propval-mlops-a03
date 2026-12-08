@@ -16,3 +16,6 @@ data
 .astro
 .pytest_cache
 .mypy_cache
+data/
+artifacts/*
+!artifacts/champion
