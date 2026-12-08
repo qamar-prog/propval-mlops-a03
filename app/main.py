@@ -1,13 +1,26 @@
 import json
 import logging
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 import joblib
-from fastapi import FastAPI
+import pandas as pd
+from fastapi import FastAPI, HTTPException
 
 from app import config
+from app.schemas import (
+    BatchPredictionResponse,
+    BatchRequest,
+    BatchSummary,
+    HousingFeatures,
+    ModelInfoResponse,
+    PredictionResponse,
+    ReloadResponse,
+    StatsResponse,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("propval.api")
@@ -18,8 +31,7 @@ REQUIRED_METADATA_KEYS = ("model_version", "model_family", "feature_names")
 def load_champion() -> dict:
     """Load the champion model and its metadata from disk.
 
-    Returns one dict so the caller can swap it into memory in a single assignment.
-    The reload endpoint (later step) reuses this function.
+    Returns one dict so callers can swap it into memory with a single assignment.
     """
     model_path = Path(config.MODEL_PATH)
     metadata_path = Path(config.METADATA_PATH)
@@ -51,6 +63,7 @@ async def lifespan(app: FastAPI):
         logger.error("Startup failed: cannot load champion artifacts. %s", exc)
         raise RuntimeError(f"Champion artifacts could not be loaded: {exc}") from exc
 
+    app.state.started_at = datetime.now(timezone.utc)
     meta = app.state.champion["metadata"]
     logger.info(
         "Champion loaded: version=%s family=%s",
@@ -58,7 +71,6 @@ async def lifespan(app: FastAPI):
         meta["model_family"],
     )
     yield
-    # Shutdown
     logger.info("Shutting down PropVal API")
 
 
@@ -70,6 +82,60 @@ app = FastAPI(
 )
 
 
+# ---------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------
+def _predict(champion: dict, records: list[HousingFeatures]) -> list[float]:
+    """Run local inference. Column order comes from the champion's own metadata."""
+    feature_names = champion["metadata"]["feature_names"]
+    frame = pd.DataFrame([r.model_dump() for r in records])[feature_names]
+    return [float(v) for v in champion["model"].predict(frame)]
+
+
+def _read_serving_stats() -> tuple[int, float]:
+    """Total predictions served since startup and mean request latency, from the audit log."""
+    path = Path(config.PREDICTION_LOG_PATH)
+    if not path.is_file():
+        return 0, 0.0
+
+    started_at = app.state.started_at
+    total = 0
+    latencies: list[float] = []
+
+    with path.open(encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+                timestamp = datetime.fromisoformat(entry["timestamp"])
+                latency = float(entry["latency_ms"])
+                count = int(entry.get("batch_size", 1))
+            except (ValueError, KeyError, TypeError):
+                continue  # skip malformed lines instead of failing /stats
+            if timestamp < started_at:
+                continue
+            total += count
+            latencies.append(latency)
+
+    mean_latency = round(sum(latencies) / len(latencies), 2) if latencies else 0.0
+    return total, mean_latency
+
+
+def _read_batch_summary() -> Optional[dict]:
+    path = Path(config.BATCH_STATS_PATH)
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------
 @app.get("/health")
 def health() -> dict:
     meta = app.state.champion["metadata"]
@@ -78,3 +144,87 @@ def health() -> dict:
         "model_loaded": True,
         "model_version": meta["model_version"],
     }
+
+
+@app.post("/predict", response_model=PredictionResponse)
+def predict(features: HousingFeatures) -> PredictionResponse:
+    champion = app.state.champion  # read once so a reload mid-request cannot mix versions
+
+    start = time.perf_counter()
+    value = _predict(champion, [features])[0]
+    latency_ms = round((time.perf_counter() - start) * 1000, 2)
+
+    return PredictionResponse(
+        predicted_median_value=round(value, 4),
+        model_version=champion["metadata"]["model_version"],
+        latency_ms=latency_ms,
+        inference_source="local",
+    )
+
+
+@app.post("/predict/batch", response_model=BatchPredictionResponse)
+def predict_batch(payload: BatchRequest) -> BatchPredictionResponse:
+    champion = app.state.champion
+
+    start = time.perf_counter()
+    values = _predict(champion, payload.records)
+    latency_ms = round((time.perf_counter() - start) * 1000, 2)
+
+    predictions = [round(v, 4) for v in values]
+    return BatchPredictionResponse(
+        predictions=predictions,
+        summary=BatchSummary(
+            count=len(predictions),
+            mean=round(sum(predictions) / len(predictions), 4),
+            min=min(predictions),
+            max=max(predictions),
+        ),
+        model_version=champion["metadata"]["model_version"],
+        latency_ms=latency_ms,
+        inference_source="local",
+    )
+
+
+@app.get("/model/info", response_model=ModelInfoResponse)
+def model_info() -> ModelInfoResponse:
+    meta = app.state.champion["metadata"]
+    return ModelInfoResponse(
+        model_version=meta["model_version"],
+        model_family=meta["model_family"],
+        feature_names=meta["feature_names"],
+        rmse=meta["rmse"],
+        mae=meta["mae"],
+        r2=meta["r2"],
+        # Promoted models carry promoted_at; the baseline only has trained_at
+        promoted_at=meta.get("promoted_at") or meta.get("trained_at"),
+    )
+
+
+@app.get("/stats", response_model=StatsResponse)
+def stats() -> StatsResponse:
+    total, mean_latency = _read_serving_stats()
+    return StatsResponse(
+        total_predictions_served=total,
+        mean_latency_ms=mean_latency,
+        started_at=app.state.started_at.isoformat(),
+        batch_summary=_read_batch_summary(),
+    )
+
+
+@app.post("/model/reload", response_model=ReloadResponse)
+def reload_model() -> ReloadResponse:
+    previous_version = app.state.champion["metadata"]["model_version"]
+    try:
+        new_champion = load_champion()
+    except Exception as exc:
+        # Keep serving the old model if the new artifacts are unreadable
+        logger.error("Reload failed, keeping version %s: %s", previous_version, exc)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Reload failed; still serving version {previous_version}: {exc}",
+        ) from exc
+
+    app.state.champion = new_champion  # single assignment swaps model and metadata together
+    new_version = new_champion["metadata"]["model_version"]
+    logger.info("Model reloaded: %s -> %s", previous_version, new_version)
+    return ReloadResponse(status="reloaded", previous_version=previous_version, new_version=new_version)
