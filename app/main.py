@@ -96,6 +96,48 @@ def _predict(champion: dict, records: list[HousingFeatures]) -> list[float]:
     return [float(v) for v in champion["model"].predict(frame)]
 
 
+def _inference_mode() -> str:
+    """Return local or sagemaker. Local stays the fallback when the env var is unset."""
+    mode = (config.INFERENCE_MODE or "local").strip().lower()
+    if mode == "local":
+        return "local"
+    if mode != "sagemaker":
+        raise HTTPException(status_code=500, detail=f"Unsupported INFERENCE_MODE: {config.INFERENCE_MODE}")
+    if not config.SAGEMAKER_ENDPOINT_NAME or not config.AWS_REGION:
+        raise HTTPException(
+            status_code=500,
+            detail="INFERENCE_MODE=sagemaker requires SAGEMAKER_ENDPOINT_NAME and AWS_REGION",
+        )
+    return "sagemaker"
+
+
+def _predict_sagemaker(records: list[HousingFeatures]) -> list[float]:
+    """Forward records to the serverless endpoint. Credentials come from the EC2 role, not from Git."""
+    import boto3
+
+    payload = {"records": [record.model_dump() for record in records]}
+    runtime = boto3.client("sagemaker-runtime", region_name=config.AWS_REGION)
+    try:
+        response = runtime.invoke_endpoint(
+            EndpointName=config.SAGEMAKER_ENDPOINT_NAME,
+            ContentType="application/json",
+            Accept="application/json",
+            Body=json.dumps(payload),
+        )
+        body = json.loads(response["Body"].read().decode("utf-8"))
+        return [float(value) for value in body["predictions"]]
+    except Exception as exc:
+        logger.error("SageMaker invoke failed: %s", exc)
+        raise HTTPException(status_code=502, detail=f"SageMaker inference failed: {exc}") from exc
+
+
+def _score(champion: dict, records: list[HousingFeatures]) -> tuple[list[float], str]:
+    source = _inference_mode()
+    if source == "sagemaker":
+        return _predict_sagemaker(records), source
+    return _predict(champion, records), source
+
+
 def append_audit_log(entry: dict) -> None:
     """Append one JSON line to the audit log. Runs as a background task, after the response."""
     try:
@@ -168,7 +210,8 @@ def predict(features: HousingFeatures, background_tasks: BackgroundTasks) -> Pre
     champion = app.state.champion  # read once so a reload mid-request cannot mix versions
 
     start = time.perf_counter()
-    value = round(_predict(champion, [features])[0], 4)
+    values, source = _score(champion, [features])
+    value = round(values[0], 4)
     latency_ms = round((time.perf_counter() - start) * 1000, 2)
     version = champion["metadata"]["model_version"]
 
@@ -188,7 +231,7 @@ def predict(features: HousingFeatures, background_tasks: BackgroundTasks) -> Pre
         predicted_median_value=value,
         model_version=version,
         latency_ms=latency_ms,
-        inference_source="local",
+        inference_source=source,
     )
 
 
@@ -197,7 +240,7 @@ def predict_batch(payload: BatchRequest, background_tasks: BackgroundTasks) -> B
     champion = app.state.champion
 
     start = time.perf_counter()
-    values = _predict(champion, payload.records)
+    values, source = _score(champion, payload.records)
     latency_ms = round((time.perf_counter() - start) * 1000, 2)
     version = champion["metadata"]["model_version"]
 
@@ -224,7 +267,7 @@ def predict_batch(payload: BatchRequest, background_tasks: BackgroundTasks) -> B
         ),
         model_version=version,
         latency_ms=latency_ms,
-        inference_source="local",
+        inference_source=source,
     )
 
 
